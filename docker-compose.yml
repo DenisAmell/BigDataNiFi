@@ -1,0 +1,230 @@
+name: bigdatanifi
+
+# CSV -> producer -> Kafka -> NiFi (streaming) -> PostgreSQL -> Metabase
+#
+# Порты на хосте (можно переопределить переменными окружения):
+#   NiFi UI          https://localhost:8443/nifi  (NIFI_PORT)
+#   Metabase         http://localhost:3000        (METABASE_PORT)
+#   PostgreSQL       localhost:5436               (POSTGRES_PORT)
+#   Kafka            localhost:9095               (KAFKA_EXTERNAL_PORT)
+
+services:
+  # ------------------------------------------------------------------
+  # PostgreSQL: таблица mock_data, отчёты (view) и служебная БД Metabase
+  # ------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: bdn_postgres
+    environment:
+      POSTGRES_DB: petshop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "${POSTGRES_PORT:-5436}:5432"
+    volumes:
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # -h localhost: во время первичной инициализации сервер слушает только unix-сокет
+      test: ["CMD-SHELL", "psql -h localhost -U postgres -d petshop -tAc 'SELECT 1 FROM mock_data LIMIT 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # Kafka в режиме KRaft (без ZooKeeper), один брокер
+  # ------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: bdn_kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:${KAFKA_EXTERNAL_PORT:-9095}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "${KAFKA_EXTERNAL_PORT:-9095}:9094"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 15s
+      retries: 30
+      start_period: 10s
+    networks: [lab]
+
+  # Создаёт топик mock_data (3 партиции) и завершается
+  kafka-init:
+    image: apache/kafka:3.8.1
+    container_name: bdn_kafka_init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+          --topic mock_data --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic mock_data
+    restart: "no"
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # Эмулятор источника: MOCK_DATA*.csv -> JSON -> Kafka
+  # ------------------------------------------------------------------
+  producer:
+    build: ./producer
+    image: bigdatanifi-producer:1.0
+    container_name: bdn_producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: mock_data
+      DATA_DIR: /data
+      SEND_DELAY_MS: "${SEND_DELAY_MS:-5}"
+    volumes:
+      - "./исходные данные:/data:ro"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # NiFi: Kafka -> PostgreSQL. HTTPS с самоподписанным сертификатом,
+  # логин/пароль учебные, порт открыт только на localhost.
+  # ------------------------------------------------------------------
+  nifi:
+    build: ./nifi
+    image: bigdatanifi-nifi:2.6.0
+    container_name: bdn_nifi
+    hostname: nifi
+    environment:
+      SINGLE_USER_CREDENTIALS_USERNAME: admin
+      SINGLE_USER_CREDENTIALS_PASSWORD: BigDataNiFiLab5
+      NIFI_WEB_PROXY_HOST: "localhost:${NIFI_PORT:-8443},nifi:8443"
+      NIFI_SENSITIVE_PROPS_KEY: bigdata-nifi-lab-key
+      NIFI_JVM_HEAP_INIT: 512m
+      NIFI_JVM_HEAP_MAX: 1g
+    ports:
+      - "127.0.0.1:${NIFI_PORT:-8443}:8443"
+    volumes:
+      # поток и очереди переживают пересоздание контейнера
+      - nifi_conf:/opt/nifi/nifi-current/conf
+      - nifi_flowfile:/opt/nifi/nifi-current/flowfile_repository
+      - nifi_content:/opt/nifi/nifi-current/content_repository
+      - nifi_state:/opt/nifi/nifi-current/state
+    healthcheck:
+      test: ["CMD-SHELL", "curl -ks -o /dev/null https://nifi:8443/nifi-api/access/config"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    networks: [lab]
+
+  # Импортирует поток nifi/flow/kafka_to_postgres.json, включает сервисы и запускает
+  # процессоры (идемпотентно: существующий поток не копируется)
+  nifi-init:
+    image: python:3.12-slim
+    container_name: bdn_nifi_init
+    command: ["python", "-u", "/init/setup_nifi.py"]
+    environment:
+      NIFI_API: https://nifi:8443/nifi-api
+      NIFI_USER: admin
+      NIFI_PASSWORD: BigDataNiFiLab5
+      FLOW_FILE: /flow/kafka_to_postgres.json
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: mock_data
+      KAFKA_GROUP_ID: nifi-mock-data
+      JDBC_URL: jdbc:postgresql://postgres:5432/petshop
+      JDBC_USER: postgres
+      JDBC_PASSWORD: postgres
+    volumes:
+      - ./nifi/init:/init:ro
+      - ./nifi/flow:/flow:ro
+    depends_on:
+      nifi:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    restart: "no"
+    networks: [lab]
+
+  # ------------------------------------------------------------------
+  # Metabase: дашборды
+  # ------------------------------------------------------------------
+  metabase:
+    image: metabase/metabase:v0.58.44
+    container_name: bdn_metabase
+    environment:
+      MB_DB_TYPE: postgres
+      MB_DB_DBNAME: metabase
+      MB_DB_HOST: postgres
+      MB_DB_PORT: "5432"
+      MB_DB_USER: postgres
+      MB_DB_PASS: postgres
+      MB_ANON_TRACKING_ENABLED: "false"
+      MB_CHECK_FOR_UPDATES: "false"
+      MB_LOAD_SAMPLE_CONTENT: "false"
+      # таблицы «для каждого продукта/клиента» длиннее стандартных 2000 строк
+      MB_UNAGGREGATED_QUERY_ROW_LIMIT: "10000"
+      JAVA_TOOL_OPTIONS: -Xmx1g
+    ports:
+      - "${METABASE_PORT:-3000}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    networks: [lab]
+
+  # Создаёт администратора, подключение к PostgreSQL и 6 дашбордов (идемпотентно)
+  metabase-init:
+    image: python:3.12-slim
+    container_name: bdn_metabase_init
+    command: ["python", "-u", "/init/setup_metabase.py"]
+    environment:
+      METABASE_URL: http://metabase:3000
+      METABASE_EMAIL: admin@example.com
+      METABASE_PASSWORD: BigDataLab5
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PG_DB: petshop
+      PG_USER: postgres
+      PG_PASSWORD: postgres
+    volumes:
+      - ./metabase/init:/init:ro
+    depends_on:
+      metabase:
+        condition: service_healthy
+    restart: "no"
+    networks: [lab]
+
+networks:
+  lab:
+    name: bdn_lab
+
+volumes:
+  pgdata:
+  kafkadata:
+  nifi_conf:
+  nifi_flowfile:
+  nifi_content:
+  nifi_state:
